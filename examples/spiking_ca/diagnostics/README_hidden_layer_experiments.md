@@ -222,3 +222,20 @@ Findings:
 - Resetting voltage to rest makes no difference within noise.
 - Step 10 accuracy: baseline 0.65 (8 seeds), weight norm with target 3.2 to 4.5 about 0.72, balanced inhibition at 15 to 25 percent about 0.68 to 0.70 (it silences the layer above 30 percent), combinations no better than weight norm alone, per cell theta, heterogeneous decay and double adaptation no better than baseline. The input layer is 0.82.
 - `ca_model.py` no longer overrides `MSTDPET.reset_state_variables`. Upstream's version already clears p_plus, p_minus and the average buffer, and the baseline is identical to every digit with the patch removed.
+
+## Dec 2026 follow ups (Dr. Hazan's three items)
+
+New options in `step10_variants.py` (set the number of CA steps with `K=<steps>`):
+- `adapt<tau>` / `adaptinf`: the hidden layer sees the input rate minus a per cell, per input reference, clipped at zero. `adapt<tau>` uses a running average; `adaptinf` uses a fixed neutral reference.
+- `gain<g>`: fixed multiplier on the input to hidden weights.
+- `wnorm[G][C]<target>`: weight norm variants (G one global factor, C clamp).
+- `narrow9` / `narrow1`: wire only the pole angle channel (9 inputs) or only index 24 into the hidden layer.
+
+Results are in `results_dec2026/` (one JSON per variant and seed, plus figures).
+
+Main findings (hidden layer pole angle decoder accuracy, 8 seeds unless noted):
+- Weight norm acts as a pure gain: it scales weights up with the step number, and a fixed gain of 3 does as well.
+- A fixed neutral reference holds accuracy at about 0.78 at step 20. A running average reference fades back toward the base curve, as expected.
+- Narrow wiring (only the angle channel) holds 0.90 to 0.92, confirming that drift in channels 1 to 5 buries the angle.
+
+Not done yet: running average test with the angle changing between CA steps, and checking that the output layer still gets enough drive under the fixed reference.

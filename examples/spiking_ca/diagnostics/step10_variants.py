@@ -28,8 +28,14 @@ variant, seed = sys.argv[1], int(sys.argv[2])
 PARTS = variant.split('+')
 BALP = next((p for p in PARTS if p.startswith('bal')), None)
 WNP = next((p for p in PARTS if p.startswith('wnorm')), None)
+ADP = next((p for p in PARTS if p.startswith('adapt')), None)   # adapt<tau>: per input running average, hidden sees clip(rate - average, 0); adaptinf = fixed neutral reference
+GAINP = next((p for p in PARTS if p.startswith('gain')), None)
+NARROWP = next((p for p in PARTS if p.startswith('narrow')), None)   # narrow9: hidden units see only the 9 channel 0 inputs; narrow1: only index 24 (the angle)
+NARROW_IDX = ([ch0 for ch0 in range(0, 54, 6)] if NARROWP == 'narrow9' else [24]) if NARROWP else None
 N = int(sys.argv[3]) if len(sys.argv) > 3 else 150
-POWER, NC, DELTA, K = 3, GRID_SIZE * GRID_SIZE, 0.02, 10
+POWER, NC, DELTA = 3, GRID_SIZE * GRID_SIZE, 0.02
+K = int(os.environ.get('K', 10))                       # number of CA steps (10 for the original runs, 50 for the long runs)
+STEPS = (0, 1, 3, 10) if K == 10 else tuple(range(0, K + 1, 10))
 ROWS = cell_rows(POLE_ANGLE_CELLS); ANGLE = 24
 enc = PoissonEncoder(time=50, dt=1.0)
 
@@ -111,8 +117,21 @@ net = build(variant, seed)
 def reset_state():
     for nm in net.layers:
         if nm != 'input': net.layers[nm].reset_state_variables()
+AVG = None
+ALPHA = 0.0 if (ADP is None or ADP == 'adaptinf') else 1.0 / float(ADP[5:])
+def reset_adapt():
+    global AVG
+    if ADP: AVG = torch.tensor(rates_of(set_inputs(restore_fixed_channels(make_grid()), np.zeros(4, dtype=np.float32))), dtype=torch.float32)  # neutral reference for every cell and input
 def run(grid):
-    r = torch.tensor(rates_of(grid), dtype=torch.float32); r[r < 0.05] = 0.0
+    global AVG
+    r = torch.tensor(rates_of(grid), dtype=torch.float32)
+    if ADP:
+        eff = (r - AVG).clamp(min=0.0)
+        AVG = AVG + ALPHA * (r - AVG)
+        r = eff
+    if NARROW_IDX is not None:
+        keep = torch.zeros(54, dtype=torch.bool); keep[NARROW_IDX] = True; r[:, ~keep] = 0.0
+    r[r < 0.05] = 0.0
     sp = enc(r); reset_network(net)
     hid = torch.zeros(NC, 32); out = torch.zeros(NC, 12); inh = torch.zeros(NC, 16)
     for t in range(50):
@@ -134,13 +153,24 @@ if BALP is not None:
     print(f'balance: excitation {E:.1f} mV, inhibitory spikes {f:.1f}, weight -{s:.3f} mV per spike (g={g})', flush=True)
 
 W_IH = net.connections[('input', 'hidden')].pipeline[0].value
+if GAINP:
+    with torch.no_grad(): W_IH.mul_(float(GAINP[4:]))
 W_IH0 = W_IH.clone()
 def renormalize(per_unit_rate, target, scaling_rate=0.2):
+    if WNG: per_unit_rate = per_unit_rate.mean().expand(32)
     for j in range(32):
         corr = 1.0 + scaling_rate * (target / max(float(per_unit_rate[j]), 0.01) - 1.0)
         W_IH[:, j] *= max(0.1, min(corr, 3.0))
-WN = float(WNP[5:].split('@')[0]) if WNP else None
+    if WNC: W_IH.clamp_(0.0, 30.0)
+# wnorm<target>[@speed]: per unit scaling toward target. Flags after 'wnorm': G = one global factor for all units, C = clamp weights to [0, 30] (the range the connection was built with)
+_fl = ''
+if WNP:
+    _rest = WNP[5:]
+    while _rest and _rest[0] in 'GC': _fl += _rest[0]; _rest = _rest[1:]
+WNG, WNC = 'G' in _fl, 'C' in _fl
+WN = float(_rest.split('@')[0]) if WNP else None
 WN_RATE = float(WNP.split('@')[1]) if WNP and '@' in WNP else 0.2
+if WNC: _orig_renorm = renormalize
 
 def restore_ch0(grid, obs):
     for i, (r, c) in enumerate(inp_cell_pos): grid[r, c, 0] = float(obs[i // 2]) * OBS_SCALE[i // 2]
@@ -155,10 +185,10 @@ def acc(X, y):
     return float(cross_val_score(make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000)), np.array(X), np.array(y), cv=StratifiedKFold(5, shuffle=True, random_state=0)).mean())
 
 rng = np.random.default_rng(seed); np.random.seed(seed); torch.manual_seed(seed)
-y, H, OUT = [], {k: [] for k in (0, 1, 3, 10)}, []
+y, H, OUT, WR = [], {k: [] for k in STEPS}, [], []
 for i in range(N):
     obs = np.array([rng.uniform(-2, 2), rng.uniform(-2, 2), rng.uniform(-0.2, 0.2), rng.uniform(-2, 2)], dtype=np.float32); y.append(int(obs[2] > 0))
-    grid = set_inputs(restore_fixed_channels(make_grid()), obs); reset_state()
+    grid = set_inputs(restore_fixed_channels(make_grid()), obs); reset_state(); reset_adapt()
     with torch.no_grad(): W_IH.copy_(W_IH0)
     for step in range(K + 1):
         hid, out, _ = run(grid)
@@ -168,6 +198,7 @@ for i in range(N):
         if step == 0: OUT.append(float(out.sum(1).mean()))
         if step == K: break
         grid = ca_update(grid, out, obs)
+    WR.append((W_IH.sum(0) / W_IH0.sum(0)).numpy())
     if i % 25 == 0: print(f'{variant} seed {seed}: {i}/{N}', flush=True)
-res = {'variant': variant, 'seed': seed, 'n': N, 'acc': {str(k): acc(H[k], y) for k in H}, 'hid_per_unit': {str(k): float(np.mean(H[k])) for k in H}, 'out_spikes_step0': float(np.mean(OUT))}
-json.dump(res, open(f'variant_{variant}_seed{seed}.json', 'w')); print(res, flush=True)
+res = {'variant': variant, 'seed': seed, 'n': N, 'acc': {str(k): acc(H[k], y) for k in H}, 'hid_per_unit': {str(k): float(np.mean(H[k])) for k in H}, 'out_spikes_step0': float(np.mean(OUT)), 'K': K, 'w_ratio_mean': float(np.mean(WR)), 'w_ratio_std_over_units': float(np.mean(np.std(np.array(WR), axis=1)))}
+json.dump(res, open(f'variant_{variant}_seed{seed}' + ('' if K == 10 else f'_K{K}') + '.json', 'w')); print(res, flush=True)
